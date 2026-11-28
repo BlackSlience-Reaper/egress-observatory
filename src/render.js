@@ -376,7 +376,7 @@ export function renderEgress(egress, run, view) {
     const target = run && item.ip && run.ip === item.ip;
     const host = item.host ? `${item.host}${item.service === 'google' ? '：Gemini 页面不允许网页读取，取 Google 自家 DNS 收到的客户端网段' : ''}` : '';
     const value = item.status === 'pending' ? `<span class="muted">${icon('pending')}等待返回</span>`
-      : item.ip ? `<button type="button" class="eg-ip" data-check="${esc(item.ip)}" data-focus-key="egress:${esc(item.name)}:${esc(item.ip)}" data-tip="检测这个 IP">${ipSpan(item.ip, view.masked)}</button>`
+      : item.ip ? `<button type="button" class="eg-ip" data-check="${esc(item.ip)}" data-focus-key="egress:${esc(item.name)}:${esc(item.ip)}" data-tip="${item.service ? esc('检测这个 IP：只看 IP 本身。它只承载这个服务的流量，连接实测走的是普通出口，不算到它头上') : '检测这个 IP'}">${ipSpan(item.ip, view.masked)}</button>`
         : item.prefix ? `<span class="eg-ip eg-prefix" tabindex="0" data-focus-key="egress:${esc(item.name)}" data-tip="${esc('Google 只回传所在网段，无法单独检测')}">${ipText(item.prefix)}</span>`
           : `<span class="muted"${item.service ? ` tabindex="0" data-focus-key="egress:${esc(item.name)}" data-tip="${esc('没有读到这个站点看到的出口：请求失败、被拦截或站点不允许网页读取。不计分')}"` : ''}>无响应</span>`;
     return `<li class="${target ? 'is-target' : ''}">

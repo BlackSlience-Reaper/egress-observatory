@@ -73,7 +73,7 @@ export const UNSURE = 0.6;
 /** A reputable ASN discounts the IP's own database labels by up to this share (ASN trust 1). */
 const ASN_RELIEF = 0.2;
 
-import { zoneOffset, sameIP, cidrContains } from './util.js';
+import { zoneOffset, sameIP, cidrContains, parseIP } from './util.js';
 
 /** Main languages per country, used only for the browser-language consistency hint. */
 const COUNTRY_LANGS = {
@@ -744,9 +744,12 @@ export function score(evidence) {
   // node, so its meter says where the service really leaves, and an AI service leaving from an unsupported region fails.
   const atTarget = exit => (exit.includes('/') ? cidrContains(exit, evidence.ip) : sameIP(exit, evidence.ip));
   const seenServices = group => services.filter(service => service.group === group && service.status === 'ok' && service.exits.length);
+  // Only exits of the checked address's family can tell: a dual-stack node's IPv6 is not "another exit" for its IPv4.
+  const targetFamily = parseIP(evidence.ip)?.v;
+  const sameFamily = service => service.exits.filter(exit => parseIP(exit.split('/')[0])?.v === targetFamily);
   const routeNote = group => {
-    const away = seenServices(group).filter(service => !service.exits.some(atTarget));
-    return away.length ? `${away.map(service => `${service.name} 实际经 ${service.exits.join('、')}${service.countries.length ? `（${service.countries.join('/')}）` : ''}`).join('；')}，不是这里检测的地址` : '';
+    const away = seenServices(group).filter(service => sameFamily(service).length && !sameFamily(service).some(atTarget));
+    return away.length ? `${away.map(service => `${service.name} 实际经 ${sameFamily(service).join('、')}${service.countries.length ? `（${service.countries.join('/')}）` : ''}`).join('；')}，不是这里检测的地址` : '';
   };
 
   const uses = {

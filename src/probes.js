@@ -135,7 +135,10 @@ export function summarizeEgress(results) {
         : domesticDiffers ? `国内站点看到 ${domestic}，海外站点看到 ${v4}（分流规则生效）` : `${ok.length} 个网站看到同一出口`;
   return {
     results, v4, v6, domestic, domesticCountry, domesticDiffers, split, web, services, serviceSplit: mixed.length > 0, routed: routed.length > 0, summary, trace,
-    ips: unique(ok.map(item => item.ip).filter(Boolean)),
+    // The browser's own exits, which decide "your exit" and what the live probes compare against. A service's node only
+    // carries that service's traffic: the probes run through the ordinary exit, so checking the node is checking
+    // another IP. Its addresses stay in services[].ips.
+    ips: unique(ok.filter(item => !item.service).map(item => item.ip).filter(Boolean)),
   };
 }
 
