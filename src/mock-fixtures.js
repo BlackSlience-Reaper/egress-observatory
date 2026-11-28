@@ -106,10 +106,12 @@ const SCENARIOS = {
   },
   partial: {
     label: '部分来源失败', ip: '192.0.2.30', net: HOME, vpnDetectionFlags: { is_vpn: false, is_bogon: false },
+    exits: { google: false },
     faults: [
       [/^https:\/\/ipapi\.co\//, 500], [/^https:\/\/ipwho\.is\//, 'network'], [/^https:\/\/api\.ipquery\.io\//, 'html'],
       [/^api:\/v1\/proxycheck/, 502], [/^api:\/v1\/ipqs/, 503], [/maxmind-geo-lite/, 503], [/otx\.alienvault\.com/, 'network'],
       [/greensnow/, 404], [/uceprotect/, 'network'], [/peeringdb\.com/, 'network'], [/(?:\/v1\/page|:4188\/lookup)\/ipsuper/, 503],
+      [/^https:\/\/api\.fast\.com\//, 'network'],
     ],
   },
   ratelimit: {
@@ -186,10 +188,11 @@ function routes({ ip: self, v6, domestic, net, vpnDetectionFlags, exits = {} }) 
       const [ip, loc] = exitOf(traceHost[host]);
       return `fl=1f1\nh=${host}\nip=${ip}\nloc=${loc}\ncolo=${net.colo}\nhttp=http/2\ntls=TLSv1.3\nwarp=off\ngateway=off\n`;
     }],
+    // exits.google === false: Google answers without forwarding a client subnet.
     [/^https:\/\/dns\.google\/resolve\?name=o-o\.myaddr\.l\.google\.com/, () => ({
       Status: 0, Answer: [
         { name: 'o-o.myaddr.l.google.com.', type: 16, TTL: 60, data: '"192.0.2.250"' },
-        { name: 'o-o.myaddr.l.google.com.', type: 16, TTL: 60, data: `"edns0-client-subnet ${exits.google || prefixOf(self)}"` },
+        ...(exits.google === false ? [] : [{ name: 'o-o.myaddr.l.google.com.', type: 16, TTL: 60, data: `"edns0-client-subnet ${exits.google || prefixOf(self)}"` }]),
       ],
     })],
     [/^https:\/\/api\.fast\.com\/netflix\/speedtest\/v2/, () => {

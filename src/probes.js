@@ -61,13 +61,22 @@ export async function detectEgress(signal, onUpdate, accept = isPublicIP) {
   }));
   await Promise.all(EGRESS_ENDPOINTS.map(async (endpoint, index) => {
     const result = await getJSON(endpoint.url, { signal, timeout: 8000, as: endpoint.as || 'json' });
-    // Google only forwards a subnet; it stands for the exit without naming the address.
-    const prefix = result.ok && endpoint.prefix ? endpoint.prefix(result.data) : null;
-    const parsed = result.ok ? parseIP(prefix ? prefix.split('/')[0] : endpoint.pick(result.data)) : null;
+    // Google only forwards a subnet; it stands for the exit without naming the address. A reply without the field,
+    // or one that cannot be read, fails only this site: the other sites and the probes waiting on them carry on.
+    let prefix = null; let parsed = null; let country = null;
+    if (result.ok) {
+      try {
+        if (endpoint.prefix) {
+          prefix = endpoint.prefix(result.data);
+          parsed = prefix ? parseIP(prefix.split('/')[0]) : null;
+        } else parsed = parseIP(endpoint.pick(result.data));
+        country = endpoint.place ? endpoint.place(result.data) || null : null;
+      } catch { prefix = null; parsed = null; country = null; }
+    }
     const ok = Boolean(parsed && accept(parsed.ip));
     results[index] = {
       ...results[index], status: ok ? 'ok' : 'error', ip: ok && !prefix ? parsed.ip : null, prefix: ok && prefix ? prefix : null, v: parsed?.v || null, ms: result.ms,
-      country: ok && endpoint.place ? endpoint.place(result.data) || null : null, raw: endpoint.trace && result.ok ? traceParse(result.data) : null,
+      country: ok ? country : null, raw: endpoint.trace && result.ok ? traceParse(result.data) : null,
     };
     onUpdate?.(results);
   }));
