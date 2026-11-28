@@ -1,4 +1,4 @@
-name: OpenAI PR Review
+name: Claude PR Review
 
 on:
   pull_request:
@@ -13,7 +13,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: openai-review-${{ github.event.pull_request.number || inputs.pull_number }}
+  group: claude-review-${{ github.event.pull_request.number || inputs.pull_number }}
   cancel-in-progress: true
 
 jobs:
@@ -37,7 +37,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REQUESTED_PR: ${{ inputs.pull_number || github.event.pull_request.number }}
-          HAS_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
         with:
           script: |
             const raw = process.env.REQUESTED_PR || '';
@@ -63,32 +63,32 @@ jobs:
             core.setOutput('pull_number', String(pull_number));
             core.setOutput('base_sha', pr.base.sha);
             core.setOutput('head_sha', pr.head.sha);
-            const enabled = eligible && process.env.HAS_OPENAI_API_KEY === 'true';
+            const enabled = eligible && process.env.HAS_ANTHROPIC_API_KEY === 'true';
             core.setOutput('enabled', String(enabled));
             await core.summary
-              .addHeading('OpenAI PR Review')
-              .addRaw(`PR #${pull_number} · gpt-6-astra · reasoning medium\n\n`)
+              .addHeading('Claude PR Review')
+              .addRaw(`PR #${pull_number} · claude-opus-5-5 · effort high\n\n`)
               .addRaw(`Head: ${pr.head.sha}\n\n`)
               .addRaw(!eligible
                 ? 'Review skipped: an open, ready PR and a triggering actor with repository write permission are required.'
                 : enabled
                 ? 'Review configured. The next job reads the diff without executing project code.'
-                : `Review pending: add OPENAI_API_KEY in https://github.com/${context.repo.owner}/${context.repo.repo}/settings/secrets/actions, then run this workflow again.`)
+                : `Review pending: add ANTHROPIC_API_KEY in https://github.com/${context.repo.owner}/${context.repo.repo}/settings/secrets/actions, then run this workflow again.`)
               .write();
             if (eligible && !enabled) {
-              core.warning('Review was not run: OPENAI_API_KEY is not configured.');
+              core.warning('Review was not run: ANTHROPIC_API_KEY is not configured.');
             }
 
   review:
     needs: prepare
     if: needs.prepare.outputs.enabled == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      final_message: ${{ steps.codex.outputs.final-message }}
+      final_message: ${{ steps.claude.outputs.final-message }}
     steps:
       - name: Read trusted review instructions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,25 +105,61 @@ jobs:
           path: source
           persist-credentials: false
 
-      - name: Review with GPT-6 Astra Medium
-        id: codex
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1
+      - name: Install Claude Code
+        run: npm install --global --no-fund --no-audit @anthropic-ai/claude-code@2.1.329
+
+      - name: Review with Claude Opus 5.5 High
+        id: claude
         env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           REVIEW_REPOSITORY: ${{ github.repository }}
           REVIEW_PR_NUMBER: ${{ needs.prepare.outputs.pull_number }}
           REVIEW_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           REVIEW_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          model: gpt-6-astra
-          effort: medium
-          codex-version: 0.166.0
-          prompt-file: ${{ github.workspace }}/trusted/.github/codex/review.md
-          working-directory: ${{ github.workspace }}/source
-          output-file: ${{ runner.temp }}/openai-review.md
-          permission-profile: ':read-only'
-          safety-strategy: drop-sudo
-          codex-args: '["--ephemeral"]'
+        run: |
+          set -euo pipefail
+          prompt="$RUNNER_TEMP/claude-review-prompt.md"
+          result="$RUNNER_TEMP/claude-review.json"
+          {
+            cat "$GITHUB_WORKSPACE/trusted/.github/claude/review.md"
+            printf '\n## 本轮可信参数\n\n'
+            printf -- '- REVIEW_REPOSITORY: %s\n' "$REVIEW_REPOSITORY"
+            printf -- '- REVIEW_PR_NUMBER: %s\n' "$REVIEW_PR_NUMBER"
+            printf -- '- REVIEW_BASE_SHA: %s\n' "$REVIEW_BASE_SHA"
+            printf -- '- REVIEW_HEAD_SHA: %s\n' "$REVIEW_HEAD_SHA"
+          } > "$prompt"
+
+          # --bare skips hooks and CLAUDE.md discovery from the PR checkout;
+          # --setting-sources user ignores the PR's .claude/settings*.json.
+          # dontAsk denies every tool call outside the read-only allowlist.
+          cd "$GITHUB_WORKSPACE/source"
+          claude --print --bare \
+            --model claude-opus-5-5 \
+            --effort high \
+            --setting-sources user \
+            --permission-mode dontAsk \
+            --no-session-persistence \
+            --output-format json \
+            --tools 'Read,Grep,Glob,Bash' \
+            --allowedTools Read Grep Glob \
+              'Bash(git diff:*)' 'Bash(git show:*)' 'Bash(git log:*)' \
+              'Bash(git merge-base:*)' 'Bash(git rev-parse:*)' \
+              'Bash(git ls-files:*)' 'Bash(git blame:*)' \
+            < "$prompt" > "$result"
+
+          if ! jq -e '.subtype == "success" and .is_error == false and (.result | length > 0)' "$result" > /dev/null; then
+            jq -c '{subtype, is_error, num_turns}' "$result" || true
+            echo '::error::Claude did not finish the review.'
+            exit 1
+          fi
+          jq -r '"Turns: \(.num_turns) · cost: $\(.total_cost_usd)"' "$result" >> "$GITHUB_STEP_SUMMARY"
+
+          delimiter="REVIEW_$(openssl rand -hex 16)"
+          {
+            echo "final-message<<$delimiter"
+            jq -r '.result' "$result"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
 
   publish:
     needs: [prepare, review]
@@ -149,14 +185,14 @@ jobs:
               core.notice('The PR revision or readiness changed; this review will not be published.');
               return;
             }
-            const marker = `<!-- openai-review:${head} -->`;
+            const marker = `<!-- claude-review:${head} -->`;
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               ...context.repo, pull_number, per_page: 100,
             });
             if (reviews.some(review =>
               review.user?.login === 'github-actions[bot]' &&
               review.commit_id === head && review.body?.includes(marker))) {
-              core.notice('This commit already has an OpenAI review.');
+              core.notice('This commit already has a Claude review.');
               return;
             }
             const body = process.env.REVIEW_BODY.trim();
@@ -168,6 +204,6 @@ jobs:
               pull_number,
               commit_id: head,
               event: 'COMMENT',
-              body: `${marker}\n## OpenAI Review · GPT-6 Astra Medium\n\n${body}`,
+              body: `${marker}\n## Claude Review · Opus 5.5 High\n\n${body}`,
             });
             await core.summary.addLink('Published PR review', review.html_url).write();
