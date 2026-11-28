@@ -1,6 +1,6 @@
 # 公开查询服务的间接补充
 
-更新日期：2026-11-23。
+更新日期：2026-11-29。
 
 本站只把实际返回、且与目标 IP 一致的字段纳入结果。间接来源保留服务名称、版本或缓存时间；没有证据的原始数据库名称继续保持未确认。
 
@@ -37,6 +37,15 @@
 ## AbuseIPDB 中的 IPinfo 字段（需要账号授权）
 
 [官方 CHECK 文档](https://docs.abuseipdb.com/#check-endpoint)明确位置、使用类型、ISP 与域名来自 IPinfo。后端已有独立的密钥配置入口；未配置时显示“未配置密钥”，这些字段保持未知。AbuseIPDB 自身的举报分保留其独立来源。
+
+## 按站点出口
+
+连接实测除普通回显服务外，还读取各服务自己的域名看到的出口，用来发现规则分流把哪些服务送往了别的节点。只采用返回的地址与国家，读取失败时保持未知。
+
+- **OpenAI / Anthropic**：`chatgpt.com`、`api.openai.com`、`claude.ai`、`api.anthropic.com` 都在 Cloudflare 后面，`/cdn-cgi/trace` 返回 `ip` 与 Cloudflare 判定的 `loc`。2026-11-29 实际请求这四个地址，均返回 HTTP 200 与 CORS `*`。
+- **Google**：Gemini 的页面不允许跨域读取。页面改用 `https://dns.google/resolve?name=o-o.myaddr.l.google.com&type=TXT`，Google 的权威服务器在 TXT 里回传它从 Google Public DNS 收到的 `edns0-client-subnet`，即访客出口所在的 /24（IPv6 为更大的前缀）。这只代表经 `dns.google` 的连接；分流规则通常把 Google 域名放在一起，但单独为 Gemini 写的规则不一定覆盖它。尚未在真实网络中观察。
+- **Netflix**：fast.com 由 Netflix 运营，规则集的 Netflix 分类通常包含它。页面调用 fast.com 自己页面使用的 `api.fast.com/netflix/speedtest/v2`（公开的页面 token，`urlCount=1`），读取 `client.ip` 与 `client.location.country`，不请求返回的测速地址。尚未在真实网络中观察。
+- YouTube、Disney+、TikTok 等没有找到网页能跨域读取的回显接口，暂不检测。
 
 ## 共享人数估计
 
