@@ -2,20 +2,51 @@
  * Live connection probes. They measure the visitor's own browser and network path, so they only
  * apply when the queried IP is the visitor's current egress.
  */
-import { getJSON, parseIP, isPublicIP, sameIP, randomId, countryCode, asnNumber, sleep, zoneOffset } from './util.js';
+import { getJSON, parseIP, isPublicIP, sameIP, cidrContains, randomId, countryCode, asnNumber, sleep, zoneOffset } from './util.js';
 
 const traceParse = body => Object.fromEntries(String(body || '').split('\n').map(line => line.split('=')).filter(pair => pair.length === 2).map(([key, value]) => [key.trim(), value.trim()]));
+const traceIP = body => traceParse(body).ip;
+const traceLoc = body => countryCode(traceParse(body).loc);
+
+/** dns.google answers o-o.myaddr.l.google.com with the client subnet it forwards: the /24 (or /56) Google saw. */
+function googleSubnet(data) {
+  const line = (data?.Answer || []).map(answer => String(answer?.data || '')).find(text => /edns0-client-subnet/i.test(text));
+  const match = line?.match(/edns0-client-subnet\s+([0-9a-f.:]+)\/(\d{1,3})/i);
+  const network = match && parseIP(match[1]);
+  return network ? `${network.ip}/${match[2]}` : null;
+}
+
+// fast.com's own page script carries this token; the API answers with the client address Netflix sees.
+const FAST_TOKEN = 'YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm';
 
 // ---------- egress: what different websites see ----------
+
+/**
+ * Rule-based proxy clients often send AI services and streaming sites through their own nodes. Each service is read
+ * on its own domains: Cloudflare's /cdn-cgi/trace on OpenAI and Anthropic domains, Google's own DNS for Google
+ * (Gemini's pages cannot be read cross-origin) and fast.com, which Netflix runs, for Netflix.
+ */
+export const EGRESS_SERVICES = Object.freeze({
+  openai: { name: 'OpenAI', group: 'ai' },
+  anthropic: { name: 'Anthropic', group: 'ai' },
+  google: { name: 'Google', group: 'ai', note: 'Gemini 的页面不允许网页跨域读取，这里取 Google 自家 DNS 收到的客户端网段；分流规则通常把 Google 域名放在一起' },
+  netflix: { name: 'Netflix', group: 'stream' },
+});
 
 export const EGRESS_ENDPOINTS = [
   { id: 'ipify4', name: 'ipify · IPv4', url: 'https://api4.ipify.org?format=json', pick: data => data?.ip },
   { id: 'ipify6', name: 'ipify · IPv6', url: 'https://api6.ipify.org?format=json', pick: data => data?.ip, v6: true },
-  { id: 'cloudflare', name: 'Cloudflare', url: 'https://www.cloudflare.com/cdn-cgi/trace', as: 'text', pick: body => traceParse(body).ip },
-  { id: 'one', name: '1.1.1.1', url: 'https://1.1.1.1/cdn-cgi/trace', as: 'text', pick: body => traceParse(body).ip },
+  { id: 'cloudflare', name: 'Cloudflare', url: 'https://www.cloudflare.com/cdn-cgi/trace', as: 'text', pick: traceIP, trace: true },
+  { id: 'one', name: '1.1.1.1', url: 'https://1.1.1.1/cdn-cgi/trace', as: 'text', pick: traceIP, trace: true },
   { id: 'ipsb', name: 'IP.SB', url: 'https://api.ip.sb/ip', as: 'text', pick: body => String(body || '').trim() },
   { id: 'ipinfo', name: 'IPinfo', url: 'https://ipinfo.io/json', pick: data => data?.ip },
   { id: 'ipip', name: 'IPIP.net（国内站点）', url: 'https://myip.ipip.net/json', pick: data => data?.data?.ip, place: data => ipipCountry(data?.data?.location), domestic: true },
+  { id: 'chatgpt', service: 'openai', name: 'ChatGPT', host: 'chatgpt.com', url: 'https://chatgpt.com/cdn-cgi/trace', as: 'text', pick: traceIP, place: traceLoc },
+  { id: 'openai-api', service: 'openai', name: 'OpenAI API', host: 'api.openai.com', url: 'https://api.openai.com/cdn-cgi/trace', as: 'text', pick: traceIP, place: traceLoc },
+  { id: 'claude', service: 'anthropic', name: 'Claude', host: 'claude.ai', url: 'https://claude.ai/cdn-cgi/trace', as: 'text', pick: traceIP, place: traceLoc },
+  { id: 'anthropic-api', service: 'anthropic', name: 'Claude API', host: 'api.anthropic.com', url: 'https://api.anthropic.com/cdn-cgi/trace', as: 'text', pick: traceIP, place: traceLoc },
+  { id: 'google', service: 'google', name: 'Google · Gemini', host: 'dns.google', url: 'https://dns.google/resolve?name=o-o.myaddr.l.google.com&type=TXT', prefix: googleSubnet },
+  { id: 'netflix', service: 'netflix', name: 'Netflix', host: 'api.fast.com', url: `https://api.fast.com/netflix/speedtest/v2?https=true&token=${FAST_TOKEN}&urlCount=1`, pick: data => data?.client?.ip, place: data => countryCode(data?.client?.location?.country) },
 ];
 
 /** IPIP.net names the place in Chinese: ["中国", "广东", …], with Hong Kong, Macao and Taiwan as provinces of 中国. */
@@ -25,33 +56,90 @@ function ipipCountry(location) {
 }
 
 export async function detectEgress(signal, onUpdate, accept = isPublicIP) {
-  const results = EGRESS_ENDPOINTS.map(endpoint => ({ id: endpoint.id, name: endpoint.name, domestic: Boolean(endpoint.domestic), status: 'pending', ip: null }));
+  const results = EGRESS_ENDPOINTS.map(endpoint => ({
+    id: endpoint.id, name: endpoint.name, domestic: Boolean(endpoint.domestic), service: endpoint.service || null, host: endpoint.host || null, status: 'pending', ip: null,
+  }));
   await Promise.all(EGRESS_ENDPOINTS.map(async (endpoint, index) => {
     const result = await getJSON(endpoint.url, { signal, timeout: 8000, as: endpoint.as || 'json' });
-    const parsed = result.ok ? parseIP(endpoint.pick(result.data)) : null;
+    // Google only forwards a subnet; it stands for the exit without naming the address. A reply without the field,
+    // or one that cannot be read, fails only this site: the other sites and the probes waiting on them carry on.
+    let prefix = null; let parsed = null; let country = null;
+    if (result.ok) {
+      try {
+        if (endpoint.prefix) {
+          prefix = endpoint.prefix(result.data);
+          parsed = prefix ? parseIP(prefix.split('/')[0]) : null;
+        } else parsed = parseIP(endpoint.pick(result.data));
+        country = endpoint.place ? endpoint.place(result.data) || null : null;
+      } catch { prefix = null; parsed = null; country = null; }
+    }
+    const ok = Boolean(parsed && accept(parsed.ip));
     results[index] = {
-      ...results[index], status: parsed && accept(parsed.ip) ? 'ok' : 'error', ip: parsed?.ip || null, v: parsed?.v || null, ms: result.ms,
-      country: parsed && endpoint.place ? endpoint.place(result.data) : null, raw: endpoint.as === 'text' && endpoint.id !== 'ipsb' ? traceParse(result.data) : null,
+      ...results[index], status: ok ? 'ok' : 'error', ip: ok && !prefix ? parsed.ip : null, prefix: ok && prefix ? prefix : null, v: parsed?.v || null, ms: result.ms,
+      country: ok ? country : null, raw: endpoint.trace && result.ok ? traceParse(result.data) : null,
     };
     onUpdate?.(results);
   }));
   return summarizeEgress(results);
 }
 
+const unique = list => [...new Set(list)];
+
+/** Same exit: the same address, or an address inside the subnet Google reported. */
+function sameExit(item, ip) {
+  return item.prefix ? cidrContains(item.prefix, ip) : sameIP(item.ip, ip);
+}
+
+/**
+ * Per service: which exits its own domains saw. `mixed` means one service sees more than one exit of the same family
+ * (or two countries), so the same account hops between addresses; `routed` means it leaves through a different exit
+ * from the one ordinary foreign sites see, which is how rule-based split routing looks and is not a risk by itself.
+ */
+function summarizeServices(results, web) {
+  return Object.entries(EGRESS_SERVICES).map(([id, info]) => {
+    const seen = results.filter(item => item.service === id);
+    const ok = seen.filter(item => item.status === 'ok');
+    const v4 = unique(ok.filter(item => item.v === 4).map(item => item.ip || item.prefix));
+    const v6 = unique(ok.filter(item => item.v === 6).map(item => item.ip || item.prefix));
+    const countries = unique(ok.map(item => item.country).filter(Boolean));
+    const mixed = v4.length > 1 || v6.length > 1 || countries.length > 1;
+    // Compare within one address family: a node's IPv6 is not "another exit" when ordinary sites only showed its IPv4.
+    const comparable = ok.filter(item => web.some(ip => parseIP(ip)?.v === item.v));
+    const routed = comparable.length ? !comparable.some(item => web.some(ip => sameExit(item, ip))) : null;
+    const status = ok.length ? 'ok' : seen.some(item => item.status === 'pending') ? 'pending' : 'error';
+    return { id, ...info, status, exits: unique([...v4, ...v6]), ips: unique(ok.map(item => item.ip).filter(Boolean)), countries, country: countries[0] || null, mixed, routed, hosts: ok.map(item => item.host) };
+  });
+}
+
 export function summarizeEgress(results) {
   const ok = results.filter(item => item.status === 'ok');
-  const foreign4 = [...new Set(ok.filter(item => !item.domestic && item.v === 4).map(item => item.ip))];
-  const v4 = results.find(item => item.id === 'ipify4' && item.ip)?.ip || ok.find(item => item.v === 4 && !item.domestic)?.ip || null;
-  const v6 = results.find(item => item.id === 'ipify6' && item.ip)?.ip || ok.find(item => item.v === 6 && !item.domestic)?.ip || null;
+  // Ordinary foreign sites: the generic echo services, without the per-service probes rule sets may route elsewhere.
+  const general = ok.filter(item => !item.domestic && !item.service);
+  const foreign4 = unique(general.filter(item => item.v === 4).map(item => item.ip));
+  const v4 = results.find(item => item.id === 'ipify4' && item.ip)?.ip || general.find(item => item.v === 4)?.ip || null;
+  const v6 = results.find(item => item.id === 'ipify6' && item.ip)?.ip || general.find(item => item.v === 6)?.ip || null;
   const domesticHit = ok.find(item => item.domestic) || null;
   const domestic = domesticHit?.ip || null;
   const domesticCountry = domesticHit?.country || null;
   const domesticDiffers = Boolean(domestic && v4 && !sameIP(domestic, v4) && !sameIP(domestic, v6));
   const split = foreign4.length > 1;
+  const web = unique(general.map(item => item.ip));
+  const services = summarizeServices(results, web);
+  const mixed = services.filter(service => service.mixed);
+  const routed = services.filter(service => service.routed);
   const trace = results.find(item => item.id === 'cloudflare' && item.raw)?.raw || results.find(item => item.id === 'one' && item.raw)?.raw || null;
+  const serviceText = service => `${service.name}（${service.exits.join('、')}${service.countries.length ? `，${service.countries.join('/')}` : ''}）`;
   const summary = split ? `不同海外网站看到 ${foreign4.length} 个 IPv4：${foreign4.join('、')}`
-    : domesticDiffers ? `国内站点看到 ${domestic}，海外站点看到 ${v4}（分流规则生效）` : `${ok.length} 个网站看到同一出口`;
-  return { results, v4, v6, domestic, domesticCountry, domesticDiffers, split, summary, trace, ips: [...new Set(ok.map(item => item.ip))] };
+    : mixed.length ? `同一服务的不同域名看到不同出口：${mixed.map(serviceText).join('；')}`
+      : routed.length ? `按站点分流：${routed.map(serviceText).join('；')} 与普通网站（${web.join('、')}）的出口不同`
+        : domesticDiffers ? `国内站点看到 ${domestic}，海外站点看到 ${v4}（分流规则生效）` : `${ok.length} 个网站看到同一出口`;
+  return {
+    results, v4, v6, domestic, domesticCountry, domesticDiffers, split, web, services, serviceSplit: mixed.length > 0, routed: routed.length > 0, summary, trace,
+    // The browser's own exits, which decide "your exit" and what the live probes compare against. A service's node only
+    // carries that service's traffic: the probes run through the ordinary exit, so checking the node is checking
+    // another IP. Its addresses stay in services[].ips.
+    ips: unique(ok.filter(item => !item.service).map(item => item.ip).filter(Boolean)),
+  };
 }
 
 // ---------- WebRTC ----------

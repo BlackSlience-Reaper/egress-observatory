@@ -73,7 +73,7 @@ export const UNSURE = 0.6;
 /** A reputable ASN discounts the IP's own database labels by up to this share (ASN trust 1). */
 const ASN_RELIEF = 0.2;
 
-import { zoneOffset } from './util.js';
+import { zoneOffset, sameIP, cidrContains, parseIP } from './util.js';
 
 /** Main languages per country, used only for the browser-language consistency hint. */
 const COUNTRY_LANGS = {
@@ -512,7 +512,7 @@ export function score(evidence) {
   if (webrtc?.status === 'ok') {
     if (webrtc.leak) {
       live.webrtc = 'bad';
-      add('live', 'webrtc', 'WebRTC 泄漏', webrtc.leakCountryDiffers ? 20 : 15, `UDP 出口 ${webrtc.leakIPs.join('、')} 与网页出口不同`);
+      add('live', 'webrtc', 'WebRTC 泄漏', 10, `UDP 出口 ${webrtc.leakIPs.join('、')} 与网页出口不同`);
     } else live.webrtc = webrtc.srflx?.length ? 'good' : 'info';
     if (webrtc.localExposed) add('live', 'webrtc-local', '内网地址暴露', 2, webrtc.localIPs.join('、'));
   }
@@ -536,23 +536,31 @@ export function score(evidence) {
   if (tz && ipTimezone && typeof tz.offset === 'number' && ipOffset !== null) {
     const mismatch = tz.offset !== ipOffset;
     live.tz = mismatch ? 'warn' : 'good';
-    if (mismatch) add('live', 'tz', '时区与 IP 不符', 3, `浏览器 ${tz.zone}，IP 所在 ${ipTimezone}`);
+    if (mismatch) add('live', 'tz', '时区与 IP 不符', 1, `浏览器 ${tz.zone}，IP 所在 ${ipTimezone}`);
   }
   const lang = probes.lang;
   const countryLangs = COUNTRY_LANGS[country] || null;
   if (lang?.languages?.length && countryLangs) {
     const match = lang.languages.some(code => countryLangs.includes(code.split('-')[0].toLowerCase()));
     live.lang = match ? 'good' : 'warn';
-    if (!match) add('live', 'lang', '语言与 IP 地区不符', 1, `浏览器 ${lang.languages.slice(0, 3).join(', ')}，${country} 常用 ${countryLangs.join('/')}`);
+    if (!match) add('live', 'lang', '语言与 IP 地区不符', 0.5, `浏览器 ${lang.languages.slice(0, 3).join(', ')}，${country} 常用 ${countryLangs.join('/')}`);
   }
   const ipv6 = probes.ipv6;
   if (ipv6?.status === 'ok' && ipv6.mismatch) {
     live.ipv6 = 'bad';
-    add('live', 'ipv6', 'IPv6 绕过代理', 8, ipv6.summary);
+    add('live', 'ipv6', 'IPv6 绕过代理', 5, ipv6.summary);
   } else if (ipv6?.status === 'ok') live.ipv6 = ipv6.address ? 'good' : 'info';
+  // Rule sets that send AI services or streaming sites through their own node are normal and cost nothing; one service
+  // seeing two exits (say chatgpt.com and api.openai.com) means the same account hops between addresses.
   const egress = probes.egress;
-  if (egress?.split) { live.egress = 'warn'; add('live', 'egress', '多出口分流', 3, egress.summary); }
-  else if (egress) live.egress = egress.domesticDiffers ? 'info' : 'good';
+  const services = egress?.services || [];
+  const mixedServices = services.filter(service => service.mixed);
+  if (egress?.split) { live.egress = 'warn'; add('live', 'egress', '多出口分流', 2, egress.summary); }
+  for (const service of mixedServices) {
+    live.egress = 'warn';
+    add('live', `egress-${service.id}`, `${service.name} 看到多个出口`, 2, `${service.hosts.join('、')} 分别看到 ${service.exits.join('、')}${service.countries.length > 1 ? `（${service.countries.join('/')}）` : ''}：同一账号会在这些地址之间切换`);
+  }
+  if (egress && !live.egress) live.egress = egress.routed || egress.domesticDiffers ? 'info' : 'good';
   const turnstile = probes.turnstile;
   if (turnstile?.status === 'ok') {
     const pts = turnstile.outcome === 'silent' ? 0 : turnstile.outcome === 'interactive' ? 8 : 15;
@@ -676,7 +684,7 @@ export function score(evidence) {
   const tcpVerdict = tcp?.status === 'ok' ? (tcp.relay ? 'relay' : tcp.osMismatch ? 'os' : null) : null;
   const tsOutcome = turnstile?.status === 'ok' ? turnstile.outcome : null;
   const rcScore = recaptcha?.status === 'ok' && typeof recaptcha.score === 'number' ? recaptcha.score : null;
-  const leakE = webrtc?.status === 'ok' && webrtc.leak ? (webrtc.leakCountryDiffers ? 1 : 0.75) : 0;
+  const leakE = webrtc?.status === 'ok' && webrtc.leak ? 1 : 0;
   const captchaPassed = (tsOutcome !== null || rcScore !== null) && (tsOutcome === null || tsOutcome === 'silent') && (rcScore === null || rcScore >= 0.7);
   const nativeDoubt = native === false ? unsureLabel(nativeCertainty, '原生性') : null;
 
@@ -716,7 +724,7 @@ export function score(evidence) {
     recaptcha: pts => { if (rcScore !== null) hit('reCAPTCHA 分数偏低', pts * clamp((0.7 - rcScore) / 0.6, 0, 1), `Google reCAPTCHA v3 = ${rcScore.toFixed(1)}`); },
     tor: (pts, max, text) => { hit('Tor 出口', pts * tor.E, voteText(tor)); if (torHard) gate(max, text); },
   });
-  const meter = (calm, build, note = '') => {
+  const meter = (calm, build, note = '', route = '') => {
     const items = []; const gates = [];
     const hit = (label, pts, detail = '', doubts = null) => {
       const doubt = doubtOf(doubts);
@@ -730,7 +738,18 @@ export function score(evidence) {
     const value = Math.round(Math.min(cap ? cap.max : 100, clamp(100 - items.reduce((sum, item) => sum + item.pts, 0), 0, 100)));
     const level = value >= 75 ? 'good' : value >= 50 ? 'warn' : 'bad';
     const why = cap?.text || (items[0]?.pts >= 5 ? `主要扣分：${items.slice(0, 2).map(item => item.label).join('、')}` : calm);
-    return { score: value, level, why, gate: cap?.text || null, note, items };
+    return { score: value, level, why, gate: cap?.text || null, note, route, items };
+  };
+  // Per-site exits (only for the visitor's own egress): a service routed through another node is judged on that
+  // node, so its meter says where the service really leaves, and an AI service leaving from an unsupported region fails.
+  const atTarget = exit => (exit.includes('/') ? cidrContains(exit, evidence.ip) : sameIP(exit, evidence.ip));
+  const seenServices = group => services.filter(service => service.group === group && service.status === 'ok' && service.exits.length);
+  // Only exits of the checked address's family can tell: a dual-stack node's IPv6 is not "another exit" for its IPv4.
+  const targetFamily = parseIP(evidence.ip)?.v;
+  const sameFamily = service => service.exits.filter(exit => parseIP(exit.split('/')[0])?.v === targetFamily);
+  const routeNote = group => {
+    const away = seenServices(group).filter(service => sameFamily(service).length && !sameFamily(service).some(atTarget));
+    return away.length ? `${away.map(service => `${service.name} 实际经 ${sameFamily(service).join('、')}${service.countries.length ? `（${service.countries.join('/')}）` : ''}`).join('；')}，不是这里检测的地址` : '';
   };
 
   const uses = {
@@ -738,19 +757,24 @@ export function score(evidence) {
     stream: meter('原生、非机房，解锁概率较高', (hit, gate, s) => {
       s.anon(91); s.hosting(55); s.business(8); s.broadcast(20); s.geoSplit(25); s.lease(8); s.shared(10);
       hit('隐私中继', 10 * anonFlags.relay.E, voteText(anonFlags.relay), [labelDoubt(anonFlags.relay)]);
-      s.ipv6(25); s.dns(10, 10, 4, 3); s.ecs(8); s.risk(0.1);
+      s.ipv6(15); s.dns(10, 10, 4, 3); s.ecs(8); s.risk(0.1);
       s.tor(60, 5, 'Tor 出口，流媒体基本都会拒绝');
-    }),
+    }, '', routeNote('stream')),
     // AI services: supported region is a hard gate; anything that reveals a different real location weighs most.
     // A datacenter address by itself matters little: AI services serve plenty of cloud and VPS traffic.
     ai: meter('地区受支持，风险较低', (hit, gate, s) => {
       if (country && AI_BLOCKED.has(country)) gate(0, `${country} 不在主流 AI 服务的支持地区`);
       else hit('部分数据库定位在不支持地区', 40 * blockedGeo.reduce((sum, item) => sum + item.share, 0), blockedGeo.map(item => `${item.value}：${item.by.join('、')}`).join('；'));
-      s.webrtc(35); s.dns(12, 25, 3, 6); s.ecs(20); s.ipv6(15);
+      s.webrtc(10); s.dns(12, 25, 3, 6); s.ecs(20); s.ipv6(8);
       s.anon(33); s.hosting(5); s.risk(0.4); s.abuse(15);
-      s.tcp(6, 2); s.tz(4); s.lang(1.5); s.turnstile(10, 25); s.bots(8);
+      s.tcp(6, 2); s.tz(2); s.lang(0.5); s.turnstile(10, 25); s.bots(8);
+      for (const service of seenServices('ai')) {
+        const blocked = service.countries.filter(code => AI_BLOCKED.has(code));
+        if (blocked.length) gate(0, `${service.name} 实际经 ${blocked.join('/')} 的出口访问，不在支持地区`);
+        if (service.mixed) hit(`${service.name} 看到多个出口`, 10, `${service.hosts.join('、')} 分别看到 ${service.exits.join('、')}`);
+      }
       s.tor(60, 10, 'Tor 出口，AI 服务会拒绝或封号');
-    }),
+    }, '', routeNote('ai')),
     // CAPTCHA frequency follows IP reputation; a measured pass outweighs the predictions.
     captcha: meter(captchaPassed ? '实测直接通过' : '一般不会弹验证码', (hit, gate, s) => {
       const k = captchaPassed ? 0.4 : 1;
@@ -766,7 +790,7 @@ export function score(evidence) {
       s.risk(0.6); s.anon(39); s.hosting(20); s.abuse(15);
       if (sfs?.appears > 0) hit('垃圾注册记录', 12 + (sfsRecent ? 5 : 0), `StopForumSpam 记录 ${sfs.appears} 次${sfs.lastseen ? `，最近 ${sfs.lastseen.slice(0, 10)}` : ''}`);
       s.broadcast(6); s.geoSplit(10); s.lease(5); s.shared(8); s.bots(8);
-      s.tz(6); s.lang(2.5); s.webrtc(20); s.dns(10, 15, 3, 4); s.tcp(5, 2); s.ipv6(10);
+      s.tz(3); s.lang(1); s.webrtc(10); s.dns(10, 15, 3, 4); s.tcp(5, 2); s.ipv6(5);
       s.tor(70, 5, 'Tor 出口，注册和支付基本都会被拦截');
     }),
     // Direct SMTP: mail blacklists, dynamic (home / mobile) ranges and PTR decide; a server IP is normal here.
@@ -784,7 +808,7 @@ export function score(evidence) {
     social: meter(homeE + mobileE >= 0.5 ? '原生住宅 / 移动网络，适合社媒运营' : '没有明显风控信号', (hit, gate, s) => {
       s.hosting(55); s.anon(52); s.broadcast(20); s.geoSplit(15); s.business(5); s.lease(8); s.shared(15);
       s.risk(0.25); s.abuse(10); s.bots(8);
-      s.tz(8); s.lang(3); s.webrtc(20); s.dns(10, 15, 4, 4); s.ipv6(15); s.tcp(6, 3);
+      s.tz(4); s.lang(1.5); s.webrtc(10); s.dns(10, 15, 4, 4); s.ipv6(8); s.tcp(6, 3);
       s.tor(80, 5, 'Tor 出口，社媒账号会被直接限制');
     }),
   };

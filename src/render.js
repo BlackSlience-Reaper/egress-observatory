@@ -2,7 +2,8 @@
 import { esc, countryName, maskIP, maskText, formatOffset, zoneOffset } from './util.js';
 import { SOURCES } from './sources.js';
 import { DNSBLS, CIDR_LISTS } from './blocklists.js';
-import { CATEGORIES, TYPE_LABEL, UNSURE } from './score.js';
+import { CATEGORIES, TYPE_LABEL, UNSURE, AI_BLOCKED } from './score.js';
+import { EGRESS_SERVICES } from './probes.js';
 import { captchaConfig } from './captcha.js';
 import { mock } from './mock.js';
 import { PAGE_PROVIDERS } from './page-providers.js';
@@ -76,7 +77,7 @@ const ipText = value => {
   const raw = String(value ?? '');
   return maskText(raw) === raw ? esc(raw) : `<span class="ipt" data-raw="${esc(raw)}">${esc(scrub(raw))}</span>`;
 };
-const pen = pts => pts ? `<span class="pen">−${Math.round(pts)}</span>` : '';
+const pen = pts => pts ? `<span class="pen">−${fmt(pts)}</span>` : '';
 const asnLink = asn => asn ? `<a class="asn" href="https://bgp.tools/as/${asn}" target="_blank" rel="noopener noreferrer">AS${asn}</a>` : '—';
 const pct = value => typeof value === 'number' ? `${Math.round(value * 100)}%` : '—';
 const fmt = value => (Math.round(value * 10) / 10).toString();
@@ -371,15 +372,38 @@ export function renderHero(run, result, view) {
 export function renderEgress(egress, run, view) {
   const box = $('egress');
   if (!egress) { box.innerHTML = '<p class="muted">正在识别你的出口…</p>'; return; }
-  const rows = egress.results.map(item => {
+  const row = item => {
     const target = run && item.ip && run.ip === item.ip;
+    const host = item.host ? `${item.host}${item.service === 'google' ? '：Gemini 页面不允许网页读取，取 Google 自家 DNS 收到的客户端网段' : ''}` : '';
+    const value = item.status === 'pending' ? `<span class="muted">${icon('pending')}等待返回</span>`
+      : item.ip ? `<button type="button" class="eg-ip" data-check="${esc(item.ip)}" data-focus-key="egress:${esc(item.name)}:${esc(item.ip)}" data-tip="${item.service ? esc('检测这个 IP：只看 IP 本身。它只承载这个服务的流量，连接实测走的是普通出口，不算到它头上') : '检测这个 IP'}">${ipSpan(item.ip, view.masked)}</button>`
+        : item.prefix ? `<span class="eg-ip eg-prefix" tabindex="0" data-focus-key="egress:${esc(item.name)}" data-tip="${esc('Google 只回传所在网段，无法单独检测')}">${ipText(item.prefix)}</span>`
+          : `<span class="muted"${item.service ? ` tabindex="0" data-focus-key="egress:${esc(item.name)}" data-tip="${esc('没有读到这个站点看到的出口：请求失败、被拦截或站点不允许网页读取。不计分')}"` : ''}>无响应</span>`;
     return `<li class="${target ? 'is-target' : ''}">
-      <span class="eg-name">${esc(item.name)}</span>
-      ${item.status === 'pending' ? `<span class="muted">${icon('pending')}等待返回</span>` : item.ip ? `<button type="button" class="eg-ip" data-check="${esc(item.ip)}" data-focus-key="egress:${esc(item.name)}:${esc(item.ip)}" data-tip="检测这个 IP">${ipSpan(item.ip, view.masked)}</button>` : '<span class="muted">无响应</span>'}
+      <span class="eg-name"${host ? ` tabindex="0" data-focus-key="egress-host:${esc(item.id)}" data-tip="${esc(host)}"` : ''}>${esc(item.name)}</span>
+      <span class="eg-val">${item.country && item.service ? flag(item.country) : ''}${value}</span>
     </li>`;
+  };
+  // Ordinary sites first, then the per-service probes that rule sets often route through their own nodes.
+  const sections = [
+    ['普通网站', item => !item.service && !item.domestic], ['国内站点', item => item.domestic],
+    ['AI 服务', item => EGRESS_SERVICES[item.service]?.group === 'ai'], ['流媒体', item => EGRESS_SERVICES[item.service]?.group === 'stream'],
+  ];
+  const rows = sections.map(([label, test]) => {
+    const items = egress.results.filter(test);
+    return items.length ? `<li class="eg-group">${esc(label)}</li>${items.map(row).join('')}` : '';
   }).join('');
-  const note = egress.split ? `<p class="eg-note warn">${icon('warn')}${esc(egress.summary)}</p>`
-    : egress.domesticDiffers ? `<p class="eg-note">${icon('info')}${esc(egress.summary)}</p>` : '';
+  const notes = [];
+  if (egress.split) notes.push(['warn', `${egress.summary}，出口在轮换或负载均衡`]);
+  for (const service of egress.services || []) {
+    if (service.mixed) notes.push(['warn', `${service.name} 的 ${service.hosts.join('、')} 看到不同出口（${service.exits.join('、')}${service.countries.length > 1 ? `，${service.countries.join('/')}` : ''}），同一账号会在这些地址间切换；检查分流规则是否漏了其中的域名`]);
+    const blocked = service.group === 'ai' ? service.countries.filter(code => AI_BLOCKED.has(code)) : [];
+    if (blocked.length) notes.push(['bad', `${service.name} 经${blocked.map(countryName).join('、')}的出口访问，不在支持地区`]);
+  }
+  const routed = (egress.services || []).filter(service => service.routed && !service.mixed);
+  if (routed.length) notes.push(['info', `按站点分流：${routed.map(service => `${service.name} → ${service.exits.join('、')}${service.country ? `（${countryName(service.country)}）` : ''}`).join('；')}，与普通网站的出口不同。各服务只看到自己的出口，不额外扣分`]);
+  if (egress.domesticDiffers) notes.push(['info', `国内站点看到 ${egress.domestic}，海外站点看到 ${egress.v4}（分流规则生效）`]);
+  const note = notes.map(([level, text]) => `<p class="eg-note ${level === 'info' ? '' : level}">${icon(level === 'bad' ? 'bad' : level)}<span>${ipText(text)}</span></p>`).join('');
   box.innerHTML = `<ul class="egress-list">${rows}</ul>${note}
     ${egress.v6 ? '' : '<p class="muted small">没有发现 IPv6 出口。</p>'}`;
 }
@@ -602,6 +626,7 @@ export function renderUses(result) {
       use.gate ? `封顶：${use.gate}` : '',
       ...use.items.map(item => `−${fmt(item.pts)} ${item.label}${item.unsure ? ' ?' : ''}${item.detail ? `：${item.detail}` : ''}${item.unsure ? `；? ${item.why}` : ''}`),
       use.items.length ? '' : use.why,
+      use.route ? `出口：${use.route}` : '',
       use.note,
       '100 起算；≥ 75 可以，50–74 看情况，< 50 不建议',
     ].filter(Boolean).join('\n');
@@ -613,6 +638,7 @@ export function renderUses(result) {
       <div class="use-head"><span class="use-name">${esc(name)}</span><span class="use-badge"><strong>${use.score}</strong>${esc(USE_LEVEL[use.level])}</span></div>
       ${gauge(use.score, { label: `${name} ${use.score} 分` })}
       ${body}
+      ${use.route ? `<span class="use-route">${icon('info')}${ipText(use.route)}</span>` : ''}
     </div>`;
   }).join('');
 }
@@ -644,7 +670,13 @@ export function renderLive(run, result, egress, view) {
   tiles.push({ label: 'IPv6', level: lv('ipv6'), value: !v6 ? '检测中' : !v6.address ? '无 IPv6' : v6.mismatch ? '绕过代理' : '一致', sub: v6?.address && !v6.isTarget ? `${flag(v6.country)}${esc(v6.org || '')}` : '', pts: itemPts(result, 'ipv6'), title: v6?.summary });
   const tr = p.trace;
   tiles.push({ label: 'Cloudflare', level: tr ? (tr.warp !== 'off' ? 'bad' : 'good') : 'none', value: tr ? (tr.warp !== 'off' ? `WARP ${esc(tr.warp)}` : 'WARP 未开启') : '—', sub: tr ? `节点 ${esc(tr.colo || '—')} · ${esc(tr.http || '')}` : '', title: tr ? `Cloudflare 认为你在 ${tr.loc}；接入节点 ${tr.colo}` : '' });
-  tiles.push({ label: '出口一致性', level: result.live.egress || 'none', value: egress ? (egress.split ? '多出口' : egress.domesticDiffers ? '国内外分流' : '单一出口') : '检测中', sub: egress ? `${egress.ips.length} 个地址` : '', pts: itemPts(result, 'egress'), title: egress?.summary });
+  const mixedNames = (egress?.services || []).filter(service => service.mixed).map(service => service.name);
+  tiles.push({
+    label: '出口一致性', level: result.live.egress || 'none',
+    value: egress ? (egress.split ? '多出口' : mixedNames.length ? '服务内多出口' : egress.routed ? '按站点分流' : egress.domesticDiffers ? '国内外分流' : '单一出口') : '检测中',
+    sub: egress ? `${egress.ips.length} 个地址${mixedNames.length ? ` · ${mixedNames.join('、')}` : ''}` : '', pts: itemPts(result, 'egress'),
+    title: egress ? [egress.summary, ...(egress.services || []).filter(service => service.status === 'ok').map(service => `${service.name}：${service.exits.join('、')}${service.countries.length ? `（${service.countries.join('/')}）` : ''}`)].join('\n') : '',
+  });
   $('live').innerHTML = tiles.map(tile).join('');
   renderCaptcha(run, result);
 }
